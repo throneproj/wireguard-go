@@ -207,7 +207,7 @@ again:
 
 	// Listen on the same port as we're using for ipv4.
 	v6conn, v6port, err := listenNet(s.externalControl, "udp6", port)
-	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
+	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 && v4conn != nil {
 		v4conn.Close()
 		tries++
 		goto again
@@ -215,8 +215,15 @@ again:
 	if err == nil {
 		port = v6port
 	} else if !errors.Is(err, syscall.EAFNOSUPPORT) {
-		v4conn.Close()
-		return nil, 0, err
+		// Some hosts have IPv6 disabled at the stack level, which surfaces as
+		// WSAEINVAL ("An invalid argument was supplied") on Windows, or assorted
+		// errors elsewhere, rather than EAFNOSUPPORT. If the IPv4 socket came up,
+		// tolerate the IPv6 failure and bind IPv4 only instead of failing the
+		// whole device.
+		if v4conn == nil {
+			return nil, 0, err
+		}
+		v6conn = nil
 	}
 	var fns []ReceiveFunc
 	if v4conn != nil {
