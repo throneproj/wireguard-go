@@ -322,7 +322,7 @@ func (peer *Peer) sendBuffersLocked(buffers [][]byte) error {
 	}
 	peer.endpoint.Unlock()
 
-	err := peer.device.net.sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize)
+	err := peer.device.gsoFallbackResult(peer.device.net.sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize))
 	if err == nil {
 		var totalLen uint64
 		for _, b := range buffers {
@@ -331,6 +331,17 @@ func (peer *Peer) sendBuffersLocked(buffers [][]byte) error {
 		peer.txBytes.Add(totalLen)
 	} else if errors.Is(err, conn.ErrRebindRequired) {
 		peer.device.scheduleBindUpdate()
+	}
+	return err
+}
+
+// gsoFallbackResult returns the result of a send that the bind already
+// retried without UDP GSO, which is all a caller needs to know.
+func (device *Device) gsoFallbackResult(err error) error {
+	var errGSO conn.ErrUDPGSODisabled
+	if errors.As(err, &errGSO) {
+		device.log.Verbosef("%v", err)
+		return errGSO.RetryErr
 	}
 	return err
 }
@@ -718,7 +729,7 @@ func (peer *Peer) sendHandshakeBuffersLocked(buffers [][]byte, candidates []conn
 	var firstErr error
 	sent := false
 	for _, endpoint := range endpoints {
-		err := peer.device.net.sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize)
+		err := peer.device.gsoFallbackResult(peer.device.net.sendTo(int(peer.flowID), buffers, endpoint, MessageEncapsulatingTransportSize))
 		if err == nil {
 			sent = true
 			peer.txBytes.Add(totalLen)
