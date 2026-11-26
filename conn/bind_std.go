@@ -648,6 +648,9 @@ retry:
 			for i := range n {
 				clear((*msgs)[i].Buffers[1:])
 				(*msgs)[i].Buffers = (*msgs)[i].Buffers[:1]
+				// and the UDP_SEGMENT cmsg, which setSrcControl does not clear where
+				// it is a no-op (Android): the retry would fail with EIO again.
+				(*msgs)[i].OOB = (*msgs)[i].OOB[:0]
 			}
 			retried = true
 			goto retry
