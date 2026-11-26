@@ -33,6 +33,9 @@ type QueueInboundElement struct {
 	packetMeta conn.ReceivedPacket
 	counter    uint64
 	keypair    *Keypair
+	// padding is the AmneziaWG S4 padding the datagram arrived with, which
+	// counts towards the observed udpWindow.
+	padding uint32
 }
 
 type QueueInboundElementsContainer struct {
@@ -65,7 +68,7 @@ func (peer *Peer) keepKeyFreshReceiving() {
 		return
 	}
 	keypair := peer.keypairs.Current()
-	if keypair != nil && keypair.isInitiator && sinceIncludingSleep(keypair.created) > (RejectAfterTime-KeepaliveTimeout-RekeyTimeout) {
+	if keypair != nil && keypair.isInitiator && sinceIncludingSleep(keypair.created) > peer.device.keyRefreshTimeoutReceiving() {
 		peer.timers.sentLastMinuteHandshake.Store(true)
 		peer.SendHandshakeInitiation(false)
 	}
@@ -134,7 +137,18 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 			// check size of packet
 
 			packet := meta.Bytes(buf.slab)
-			msgType, _ := parseTypeField(packet)
+			var msgType, padding uint32
+			if device.awgFraming.Load() {
+				var ok bool
+				packet, msgType, padding, ok = device.decodeFraming(packet)
+				if !ok {
+					continue
+				}
+				meta.Offset += int(padding)
+				meta.Size = len(packet)
+			} else {
+				msgType, _ = parseTypeField(packet)
+			}
 
 			switch msgType {
 
@@ -161,7 +175,7 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 
 				// check keypair expiry
 
-				if sinceIncludingSleep(keypair.created) > RejectAfterTime {
+				if sinceIncludingSleep(keypair.created) > device.keychainExpireTime() {
 					continue
 				}
 
@@ -181,6 +195,7 @@ func (device *Device) RoutineReceiveIncoming(recvName string, maxBatchSize int, 
 				}
 				elem.keypair = keypair
 				elem.counter = 0
+				elem.padding = padding
 
 				elemsForPeer, ok := elemsByPeer[peer]
 				if !ok {
@@ -328,7 +343,9 @@ func (device *Device) RoutineHandshake(id int) {
 
 			// endpoints destination address is the source of the datagram
 
-			if device.IsUnderLoad() {
+			// With cookies disabled a peer can never learn a cookie, so the
+			// under-load path would reject every handshake at the MAC2 check.
+			if !device.disableCookies.Load() && device.IsUnderLoad() {
 
 				// verify MAC2 field
 
@@ -362,6 +379,8 @@ func (device *Device) RoutineHandshake(id int) {
 				device.log.Errorf("Failed to decode initiation message")
 				goto skip
 			}
+			// an AmneziaWG H1 type is not the canonical one ConsumeMessageInitiation expects
+			msg.Type = elem.msgType
 
 			// consume initiation
 
@@ -403,6 +422,8 @@ func (device *Device) RoutineHandshake(id int) {
 				device.log.Errorf("Failed to decode response message")
 				goto skip
 			}
+			// an AmneziaWG H2 type is not the canonical one ConsumeMessageResponse expects
+			msg.Type = elem.msgType
 
 			// consume response
 
@@ -530,7 +551,11 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 		}
 		rxBytesLen += uint64(len(elem.packet) + MinMessageSize)
 
-		if len(elem.packet) == 0 {
+		peer.observeUdpWindow(elem.padding + MinMessageSize + uint32(len(elem.packet)))
+
+		// AmneziaWG content padding turns a keepalive into a run of zero bytes,
+		// which is not a valid IP packet either way.
+		if len(elem.packet) == 0 || elem.packet[0] == 0 {
 			device.log.Verbosef("%v - Receiving keepalive packet", peer)
 			continue
 		}
@@ -600,4 +625,102 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
 	for _, elem := range elems {
 		device.PutInboundElement(elem)
 	}
+}
+
+func applyHash(dst, src, hash []byte) {
+	for i := range dst {
+		dst[i] = src[i] ^ hash[i]
+	}
+}
+
+// decodeFraming strips the AmneziaWG framing off a datagram: it classifies the
+// message by the H1-H4 ranges, cuts off the S1-S4 padding and any random
+// trailer, and removes header protection in place. It returns the message
+// proper, its canonical type and the padding that preceded it, or the datagram
+// unchanged with [MessageUnknownType] when nothing matches.
+func (device *Device) decodeFraming(packet []byte) ([]byte, uint32, uint32, bool) {
+	// Header protection is nonced by the leading padding, so the cipher can be
+	// built before the type is known. Its first four keystream bytes cover the
+	// type field, which is probed at several padding offsets without
+	// advancing the stream.
+	cip, err := device.HeaderProtectionCipher(packet)
+	if err != nil {
+		device.log.Verbosef("Failed to initialize header protection cipher: %v", err)
+		return nil, 0, 0, false
+	}
+	var typeHash [4]byte
+	if cip != nil {
+		cip.XORKeyStream(typeHash[:], typeHash[:])
+	}
+
+	msgSize, msgType, padding := device.DeterminePacketTypeAndPadding(packet, typeHash[:])
+	if msgType == MessageUnknownType {
+		return packet, msgType, 0, true
+	}
+	packet = packet[padding:]
+	end := MessageTransportHeaderSize
+	if msgType != MessageTransportType {
+		packet = packet[:msgSize]
+		end = msgSize
+	}
+	if cip != nil {
+		applyHash(packet[:4], packet[:4], typeHash[:])
+		cip.XORKeyStream(packet[4:end], packet[4:end])
+	}
+	return packet, msgType, padding, true
+}
+
+// DeterminePacketTypeAndPadding classifies an incoming packet using the
+// configured AmneziaWG H1-H4 magic header ranges and returns the canonical
+// message size and type along with the amount of S1-S4 leading padding
+// preceding it. typeHash is the header protection keystream covering the type
+// field, or four zero bytes when header protection is off.
+//
+// The fixed-size handshake types are checked before transport, as amneziawg-go
+// does: their size tests are exact, while transport only has a lower bound, so
+// with S1-S4 differing a handshake can also satisfy the transport size test and
+// its padding can happen to land in H4. The H1-H4 ranges are non-overlapping,
+// so a value at a given offset matches at most one type, but different types
+// read from different offsets. The returned size excludes padding and is
+// meaningless for transport messages, which are variable-length.
+func (device *Device) DeterminePacketTypeAndPadding(packet []byte, typeHash []byte) (int, uint32, uint32) {
+	var headerBytes [4]byte
+	size := len(packet)
+
+	// With random trailers a fixed-size message arrives arbitrarily longer than
+	// its nominal size: sizeFloor lets any length above it match too.
+	sizeFloor := size
+	if !device.randomTrailers.Load() {
+		sizeFloor = 0
+	}
+
+	if padding := device.paddings.init.Load(); size == int(padding)+MessageInitiationSize || sizeFloor > int(padding)+MessageInitiationSize {
+		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
+		if device.headers.init.Load().Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
+			return MessageInitiationSize, MessageInitiationType, padding
+		}
+	}
+
+	if padding := device.paddings.response.Load(); size == int(padding)+MessageResponseSize || sizeFloor > int(padding)+MessageResponseSize {
+		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
+		if device.headers.response.Load().Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
+			return MessageResponseSize, MessageResponseType, padding
+		}
+	}
+
+	if padding := device.paddings.cookie.Load(); size == int(padding)+MessageCookieReplySize || sizeFloor > int(padding)+MessageCookieReplySize {
+		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
+		if device.headers.cookie.Load().Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
+			return MessageCookieReplySize, MessageCookieReplyType, padding
+		}
+	}
+
+	if padding := device.paddings.transport.Load(); size >= int(padding)+MessageTransportSize {
+		applyHash(headerBytes[:], packet[padding:padding+4], typeHash)
+		if device.headers.transport.Load().Contains(binary.LittleEndian.Uint32(headerBytes[:])) {
+			return MessageTransportSize, MessageTransportType, padding
+		}
+	}
+
+	return 0, MessageUnknownType, 0
 }

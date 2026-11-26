@@ -44,6 +44,11 @@ type Peer struct {
 	lastHandshakeNano   atomic.Int64  // nanoseconds since epoch
 	handshakeOnUserSend atomic.Bool   // attempt handshake following next outbound transport
 
+	// awaitHandshake holds transport packets back after a rebind until a
+	// handshake message has opened the flow on the new socket, so that it
+	// starts with the AmneziaWG I1-I5 and junk packets of an initiation.
+	awaitHandshake atomic.Bool
+
 	sessionState struct {
 		sync.Mutex
 		current        PeerSessionState
@@ -79,6 +84,7 @@ type Peer struct {
 		zeroKeyMaterial         *Timer
 		persistentKeepalive     *Timer
 		handshakeAttempts       atomic.Uint32
+		maxHandshakeAttempts    atomic.Uint32
 		needAnotherKeepalive    atomic.Bool
 		sentLastMinuteHandshake atomic.Bool
 	}
@@ -109,7 +115,12 @@ type Peer struct {
 
 	cookieGenerator             CookieGenerator
 	trieEntries                 list.List
-	persistentKeepaliveInterval atomic.Uint32
+	persistentKeepaliveInterval AtomicUintRange
+
+	// udpWindow is the largest packet size observed on this session, and the
+	// upper bound AmneziaWG random trailers are sized against so that padded
+	// packets stay within the size distribution the path already carries.
+	udpWindow atomic.Uint32
 
 	// flowID pins this peer's decrypted packets to a single TUN write queue
 	// when the device is a [tun.MultiQueueDevice], and its encrypted packets
@@ -161,6 +172,8 @@ func (device *Device) newPeer(pk NoisePublicKey, conf *NewPeerConfig, deleteOnId
 
 	// create peer
 	peer := new(Peer)
+
+	peer.udpWindow.Store(DefaultUdpWindow)
 
 	peer.cookieGenerator.Init(pk)
 	peer.device = device
@@ -258,7 +271,41 @@ func (p *Peer) SetHybridHandshake(hybrid bool) {
 func (peer *Peer) SendBuffers(buffers [][]byte) error {
 	peer.device.net.RLock()
 	defer peer.device.net.RUnlock()
+	return peer.sendBuffersLocked(buffers)
+}
 
+// sendTransportBuffers is SendBuffers for transport packets, which it drops
+// while awaitHandshake holds them back.
+func (peer *Peer) sendTransportBuffers(buffers [][]byte) error {
+	peer.device.net.RLock()
+	defer peer.device.net.RUnlock()
+	if peer.awaitHandshake.Load() {
+		return nil
+	}
+	return peer.sendBuffersLocked(buffers)
+}
+
+// sendHandshakeMessage sends an initiation, led by its AmneziaWG prelude, or a
+// response to the peer's endpoint and to every candidate when there are any.
+// Once it is out the flow on the current socket is open, which releases the
+// transport packets awaitHandshake holds back.
+func (peer *Peer) sendHandshakeMessage(buffers [][]byte, candidates []conn.Endpoint) error {
+	peer.device.net.RLock()
+	defer peer.device.net.RUnlock()
+	var err error
+	if len(candidates) > 0 {
+		err = peer.sendHandshakeBuffersLocked(buffers, candidates)
+	} else {
+		err = peer.sendBuffersLocked(buffers)
+	}
+	if err == nil {
+		peer.awaitHandshake.Store(false)
+	}
+	return err
+}
+
+// sendBuffersLocked is SendBuffers for a caller holding the net read lock.
+func (peer *Peer) sendBuffersLocked(buffers [][]byte) error {
 	if peer.device.isClosed() {
 		return nil
 	}
@@ -347,7 +394,7 @@ func (peer *Peer) Start() {
 	peer.queuedOutboundPackets.Store(0)
 
 	peer.handshake.mutex.Lock()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyTimeout + time.Second))
+	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyMinTimeout() + time.Second))
 	peer.handshake.mutex.Unlock()
 
 	peer.device.queue.encryption.wg.Add(1) // keep encryption queue open for our writes
@@ -367,7 +414,7 @@ func (peer *Peer) Start() {
 	// it's reclaimed after RejectAfterTime*3 of no session and is guaranteed to
 	// be torn down by a matching Stop. A completed handshake re-Mods it.
 	if peer.deleteOnIdle {
-		peer.timers.zeroKeyMaterial.Mod(RejectAfterTime * 3)
+		peer.timers.zeroKeyMaterial.Mod(device.keychainExpireTime() * 3)
 	}
 }
 
@@ -410,7 +457,7 @@ func (peer *Peer) ExpireCurrentKeypairs() {
 	handshake.mutex.Lock()
 	peer.device.indexTable.Delete(handshake.localIndex)
 	handshake.Clear()
-	peer.handshake.lastSentHandshake = time.Now().Add(-(RekeyTimeout + time.Second))
+	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyMinTimeout() + time.Second))
 	handshake.mutex.Unlock()
 
 	keypairs := &peer.keypairs
@@ -607,6 +654,10 @@ func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
 	if peer.endpoint.disableRoaming {
 		return
 	}
+	if old := peer.endpoint.val; old == nil || old.DstIP() != endpoint.DstIP() {
+		// A new path has its own size distribution; start observing afresh.
+		peer.udpWindow.Store(DefaultUdpWindow)
+	}
 	peer.endpoint.clearSrcOnTx = false
 	peer.endpoint.val = endpoint
 }
@@ -627,12 +678,10 @@ func (peer *Peer) resolveEndpoints() []conn.Endpoint {
 	return peer.endpoint.candidates
 }
 
-// sendHandshakeBuffers sends buffers to the peer's current endpoint and every
-// candidate. It succeeds when at least one endpoint accepted the send.
-func (peer *Peer) sendHandshakeBuffers(buffers [][]byte, candidates []conn.Endpoint) error {
-	peer.device.net.RLock()
-	defer peer.device.net.RUnlock()
-
+// sendHandshakeBuffersLocked sends buffers to the peer's current endpoint and
+// every candidate. It succeeds when at least one endpoint accepted the send.
+// The caller must hold the net read lock.
+func (peer *Peer) sendHandshakeBuffersLocked(buffers [][]byte, candidates []conn.Endpoint) error {
 	if peer.device.isClosed() {
 		return nil
 	}

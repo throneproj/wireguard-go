@@ -377,7 +377,7 @@ again:
 			s.reservedAccess.RLock()
 			if len(s.reservedForEndpoint) > 0 {
 				for _, packet := range packets[:count] {
-					if packet.Size > 3 {
+					if hasReservedField(slab[packet.Offset : packet.Offset+packet.Size]) {
 						source := packet.Endpoint.(*StdNetEndpoint).AddrPort
 						if _, loaded := s.reservedForEndpoint[netip.AddrPortFrom(source.Addr().Unmap(), source.Port())]; loaded {
 							clear(slab[packet.Offset+1 : packet.Offset+4])
@@ -620,7 +620,7 @@ func (s *StdNetBind) SendTo(flow int, bufs [][]byte, endpoint Endpoint, offset i
 	s.reservedAccess.RUnlock()
 	if reservedLoaded {
 		for _, buf := range bufs {
-			if len(buf) > offset+3 {
+			if canSetReserved(buf[offset:]) {
 				copy(buf[offset+1:offset+4], reserved[:])
 			}
 		}
@@ -670,6 +670,24 @@ func (s *StdNetBind) SetReservedForEndpoint(destination netip.AddrPort, reserved
 	s.reservedAccess.Lock()
 	s.reservedForEndpoint[netip.AddrPortFrom(destination.Addr().Unmap(), destination.Port())] = reserved
 	s.reservedAccess.Unlock()
+}
+
+// canSetReserved reports whether b is a canonical WireGuard message, so its
+// reserved bytes can carry the endpoint's reserved value. They must be zero,
+// except for the retry bit (bit 31) of a hybrid initiation or response, which
+// the reserved value overwrites as upstream does. That leaves AmneziaWG
+// padded, renumbered and junk packets untouched.
+func canSetReserved(b []byte) bool {
+	if len(b) <= 3 || b[0] < 1 || b[0] > 4 || b[1] != 0 || b[2] != 0 {
+		return false
+	}
+	return b[3] == 0 || b[3] == 0x80 && (b[0] == 1 || b[0] == 2)
+}
+
+// hasReservedField reports whether b can be a canonical WireGuard message, whose
+// reserved bytes are cleared on receive.
+func hasReservedField(b []byte) bool {
+	return len(b) > 3 && b[0] >= 1 && b[0] <= 4
 }
 
 func (s *StdNetBind) send(sock *stdNetSocket, msgs []ipv6.Message) error {

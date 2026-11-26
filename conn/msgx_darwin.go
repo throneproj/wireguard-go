@@ -188,6 +188,10 @@ var sendMsgXPool = sync.Pool{New: func() any {
 // sendMsgX sends msgs with a single syscall, over a connected socket when the
 // bind has one and by addressing every message otherwise.
 func (s *StdNetBind) sendMsgX(sock *stdNetSocket, msgs []ipv6.Message) error {
+	// a batch whose packets were all dropped would index an empty slice below
+	if len(msgs) == 0 {
+		return nil
+	}
 	rawConn := sock.rc
 	isV6 := sock.isV6
 	destination := M.AddrPortFromNet(msgs[0].Addr)

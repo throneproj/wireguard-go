@@ -24,6 +24,13 @@ const (
 	CookieRefreshTime       = time.Second * 120
 	HandshakeInitationRate  = time.Second / 50
 	PaddingMultiple         = 16
+	// DefaultUdpWindow sizes AmneziaWG random trailers until a larger packet
+	// has been seen on the session.
+	DefaultUdpWindow = 500
+	// maxPaddedMessageSize is the smallest MaxSegmentSize of any platform
+	// (iOS). S1-S4 are bounded by it so a padded handshake or keepalive is
+	// sendable and receivable everywhere.
+	maxPaddedMessageSize = 1700
 )
 
 const (

@@ -464,7 +464,7 @@ func (bind *WinRingBind) receiveIPv4(slab []byte, packets []ReceivedPacket) (int
 	bind.mu.RLock()
 	defer bind.mu.RUnlock()
 	n, ep, err := bind.v4.Receive(slab, &bind.isOpen)
-	if n > 3 {
+	if hasReservedField(slab[:n]) {
 		bind.reservedAccess.RLock()
 		_, loaded := bind.reservedForEndpoint[ep.(*WinRingEndpoint).unmappedAddrPort()]
 		bind.reservedAccess.RUnlock()
@@ -483,7 +483,7 @@ func (bind *WinRingBind) receiveIPv6(slab []byte, packets []ReceivedPacket) (int
 	bind.mu.RLock()
 	defer bind.mu.RUnlock()
 	n, ep, err := bind.v6.Receive(slab, &bind.isOpen)
-	if n > 3 {
+	if hasReservedField(slab[:n]) {
 		bind.reservedAccess.RLock()
 		_, loaded := bind.reservedForEndpoint[ep.(*WinRingEndpoint).unmappedAddrPort()]
 		bind.reservedAccess.RUnlock()
@@ -562,7 +562,7 @@ func (bind *WinRingBind) Send(bufs [][]byte, endpoint Endpoint, offset int) erro
 	defer bind.mu.RUnlock()
 	for _, buf := range bufs {
 		buf = buf[offset:]
-		if reservedLoaded && len(buf) > 3 {
+		if reservedLoaded && canSetReserved(buf) {
 			copy(buf[1:4], reserved[:])
 		}
 		switch nend.family {
@@ -665,6 +665,24 @@ func (bind *WinRingBind) BindSocketToInterface6(interfaceIndex uint32, blackhole
 	}
 	bind.v6.blackhole = blackhole
 	return nil
+}
+
+func (bind *WinRingBind) PeekLookAtSocketFd4() (fd int, err error) {
+	bind.mu.RLock()
+	defer bind.mu.RUnlock()
+	if bind.isOpen.Load() != 1 {
+		return -1, net.ErrClosed
+	}
+	return int(bind.v4.sock), nil
+}
+
+func (bind *WinRingBind) PeekLookAtSocketFd6() (fd int, err error) {
+	bind.mu.RLock()
+	defer bind.mu.RUnlock()
+	if bind.isOpen.Load() != 1 {
+		return -1, net.ErrClosed
+	}
+	return int(bind.v6.sock), nil
 }
 
 func bindSocketToInterface4(handle windows.Handle, interfaceIndex uint32) error {
