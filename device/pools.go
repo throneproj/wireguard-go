@@ -171,6 +171,8 @@ func (device *Device) GetOutboundElement() *QueueOutboundElement {
 	elem := device.pool.outboundElements.Get().(*QueueOutboundElement)
 	elem.plaintextOffset = 0
 	elem.nonce = 0
+	elem.exclusive = false
+	elem.isKeepalive = false
 	// buffer, packet, keypair, and peer were cleared (if necessary) by [QueueOutboundElement.clearPointers].
 	return elem
 }

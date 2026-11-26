@@ -118,6 +118,61 @@ type Device struct {
 	closed       chan struct{}
 	log          *Logger
 	pauseManager pause.Manager
+
+	// AmneziaWG obfuscation configuration. With no amnezia options set every
+	// field is zero or canonical and the device behaves like upstream.
+	junk struct {
+		min   atomic.Uint32
+		max   atomic.Uint32
+		count atomic.Uint32
+	}
+
+	headers struct {
+		init      AtomicUintRange
+		cookie    AtomicUintRange
+		response  AtomicUintRange
+		transport AtomicUintRange
+	}
+
+	paddings struct {
+		init      atomic.Uint32
+		response  atomic.Uint32
+		cookie    atomic.Uint32
+		transport atomic.Uint32
+	}
+
+	ipackets [5]atomic.Pointer[obfChain]
+
+	headerProtection struct {
+		sync.RWMutex
+		// enabled mirrors "key is set" so the per-packet fast path can skip
+		// the lock entirely when header protection is not configured.
+		enabled atomic.Bool
+		key     HeaderCipherKey
+	}
+
+	contentPaddingAddition AtomicUintRange
+
+	timings struct {
+		rekeyAfterTimeSec    AtomicUintRange
+		rekeyTimeoutSec      AtomicUintRange
+		rejectAfterTimeSec   AtomicUintRange
+		keepaliveTimeoutSec  AtomicUintRange
+		maxHandshakeAttempts AtomicUintRange
+	}
+
+	// randomTrailers pads every emitted message up to the peer's udpWindow,
+	// so that packet sizes no longer identify the message type.
+	randomTrailers atomic.Bool
+	// disableCookies keeps an under-load device silent instead of answering
+	// with a fixed-size cookie reply.
+	disableCookies atomic.Bool
+
+	// awgFraming reports that H1-H4, S1-S4, header protection or random
+	// trailers change the message framing on the wire. While it is off the
+	// receive path parses packets exactly like upstream, and the hybrid PQ
+	// handshake, which AmneziaWG framing cannot carry, is allowed.
+	awgFraming atomic.Bool
 }
 
 type config struct {
@@ -432,7 +487,7 @@ func (device *Device) upLocked() error {
 	device.peers.RUnlock()
 	for _, peer := range peers {
 		peer.Start()
-		if peer.persistentKeepaliveInterval.Load() > 0 {
+		if !peer.persistentKeepaliveInterval.Load().IsZero() {
 			peer.SendKeepalive()
 		}
 	}
@@ -566,6 +621,18 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 		)
 		device.config.queueStagedSize = want
 	}
+
+	// Default magic headers map each message type to its canonical constant,
+	// so detection and generation are exact until H1-H4 are configured.
+	var rang UintRange
+	rang.FromUint32(MessageInitiationType, MessageInitiationType)
+	device.headers.init.Store(rang)
+	rang.FromUint32(MessageResponseType, MessageResponseType)
+	device.headers.response.Store(rang)
+	rang.FromUint32(MessageCookieReplyType, MessageCookieReplyType)
+	device.headers.cookie.Store(rang)
+	rang.FromUint32(MessageTransportType, MessageTransportType)
+	device.headers.transport.Store(rang)
 
 	device.PopulatePools()
 
@@ -950,10 +1017,11 @@ func (device *Device) SendKeepalivesToPeersWithCurrentKeypair() {
 	// peers.RLock across that path would invert the
 	// staticIdentity < peers hierarchy (see lock-ordering.md).
 	var peers []*Peer
+	timeout := device.keychainExpireTime()
 	device.peers.RLock()
 	for _, peer := range device.peers.keyMap {
 		peer.keypairs.RLock()
-		sendKeepalive := peer.keypairs.current != nil && sinceIncludingSleep(peer.keypairs.current.created) <= RejectAfterTime
+		sendKeepalive := peer.keypairs.current != nil && sinceIncludingSleep(peer.keypairs.current.created) <= timeout
 		peer.keypairs.RUnlock()
 		if sendKeepalive {
 			peers = append(peers, peer)
@@ -1030,17 +1098,30 @@ func (device *Device) scheduleBindUpdate() {
 }
 
 func (device *Device) BindUpdate() error {
+	rekey, err := device.bindUpdate()
+	// The live sessions would otherwise open the new flow with transport
+	// packets; a fresh initiation brings its AmneziaWG prelude first.
+	for _, peer := range rekey {
+		peer.ExpireCurrentKeypairs()
+		peer.SendHandshakeInitiation(false)
+	}
+	return err
+}
+
+// bindUpdate reopens the bind and returns the peers whose live session has to
+// be rekeyed through a handshake on the new socket.
+func (device *Device) bindUpdate() ([]*Peer, error) {
 	device.net.Lock()
 	defer device.net.Unlock()
 
 	// close existing sockets
 	if err := closeBindLocked(device); err != nil {
-		return err
+		return nil, err
 	}
 
 	// open new sockets
 	if !device.isUp() {
-		return nil
+		return nil, nil
 	}
 
 	// bind to new port
@@ -1051,28 +1132,34 @@ func (device *Device) BindUpdate() error {
 	recvFns, netc.port, err = netc.bind.Open(netc.port)
 	if err != nil {
 		netc.port = 0
-		return err
+		return nil, err
 	}
 
 	netc.netlinkCancel, err = device.startRouteListener(netc.bind)
 	if err != nil {
 		netc.bind.Close()
 		netc.port = 0
-		return err
+		return nil, err
 	}
 
 	// set fwmark
 	if netc.fwmark != 0 {
 		err = netc.bind.SetMark(netc.fwmark)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	// clear cached source addresses
+	var rekey []*Peer
+	prelude := device.hasHandshakePrelude()
 	device.peers.RLock()
 	for _, peer := range device.peers.keyMap {
 		peer.markEndpointSrcForClearing()
+		if prelude && peer.keypairs.Current() != nil {
+			peer.awaitHandshake.Store(true)
+			rekey = append(rekey, peer)
+		}
 	}
 	device.peers.RUnlock()
 
@@ -1087,7 +1174,41 @@ func (device *Device) BindUpdate() error {
 	}
 
 	device.log.Verbosef("UDP bind has been updated")
-	return nil
+	return rekey, nil
+}
+
+// hasHandshakePrelude reports whether initiations are led by AmneziaWG I1-I5
+// or junk packets, which a DPI-evading configuration needs to open a flow.
+func (device *Device) hasHandshakePrelude() bool {
+	if device.junk.count.Load() > 0 {
+		return true
+	}
+	for i := range device.ipackets {
+		if device.ipackets[i].Load() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// updateFraming refreshes awgFraming from the settings that change how
+// messages are framed on the wire.
+func (device *Device) updateFraming() {
+	var init, response, cookie, transport UintRange
+	init.FromUint32(MessageInitiationType, MessageInitiationType)
+	response.FromUint32(MessageResponseType, MessageResponseType)
+	cookie.FromUint32(MessageCookieReplyType, MessageCookieReplyType)
+	transport.FromUint32(MessageTransportType, MessageTransportType)
+	device.awgFraming.Store(device.headers.init.Load() != init ||
+		device.headers.response.Load() != response ||
+		device.headers.cookie.Load() != cookie ||
+		device.headers.transport.Load() != transport ||
+		device.paddings.init.Load() != 0 ||
+		device.paddings.response.Load() != 0 ||
+		device.paddings.cookie.Load() != 0 ||
+		device.paddings.transport.Load() != 0 ||
+		device.headerProtection.enabled.Load() ||
+		device.randomTrailers.Load())
 }
 
 func (device *Device) BindClose() error {
