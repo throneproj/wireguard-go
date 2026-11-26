@@ -323,8 +323,9 @@ again:
 	}
 	if err == nil {
 		port = v6port
-	} else if !errors.Is(err, syscall.EAFNOSUPPORT) {
-		closeConns(v4conns)
+	} else if !errors.Is(err, syscall.EAFNOSUPPORT) && len(v4conns) == 0 {
+		// A stack with IPv6 disabled fails with WSAEINVAL on Windows (and
+		// assorted errors elsewhere) rather than EAFNOSUPPORT: keep IPv4 only.
 		return nil, 0, err
 	}
 
