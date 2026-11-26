@@ -1200,13 +1200,6 @@ func (peer *Peer) processOutboundContainer(elemsContainer *QueueOutboundElements
 		device.PutOutboundElement(elem)
 	}
 	if err != nil {
-		var errGSO conn.ErrUDPGSODisabled
-		if errors.As(err, &errGSO) {
-			device.log.Verbosef(err.Error())
-			err = errGSO.RetryErr
-		}
-	}
-	if err != nil {
 		device.log.Errorf("%v - Failed to send data packets: %v", peer, err)
 		return
 	}
