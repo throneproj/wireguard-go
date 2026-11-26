@@ -49,6 +49,9 @@ type StdNetBind struct {
 	egressProvider      EgressProvider
 	onRead              func(size int)
 	onWrite             func(size int)
+	newOpener           func() []byte
+	openerAccess        sync.RWMutex
+	openerFlows         map[netip.AddrPort]*openerFlow
 	reservedAccess      sync.RWMutex
 	reservedForEndpoint map[netip.AddrPort][3]uint8
 
@@ -67,6 +70,12 @@ type StdNetBind struct {
 
 	blackhole4 bool
 	blackhole6 bool
+}
+
+type openerFlow struct {
+	conn   *net.UDPConn
+	access sync.Mutex
+	opened atomic.Bool
 }
 
 // stdNetSocket is one UDP socket. See [WithSockets].
@@ -292,6 +301,9 @@ func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
 		return nil, 0, ErrBindAlreadyOpen
 	}
 	s.msgx.reset()
+	s.openerAccess.Lock()
+	clear(s.openerFlows)
+	s.openerAccess.Unlock()
 
 	if s.config.sockets < 1 {
 		return nil, 0, fmt.Errorf("%d bind sockets requested, must be at least 1", s.config.sockets)
@@ -406,6 +418,14 @@ func (s *StdNetBind) SetEgressProvider(provider EgressProvider) {
 func (s *StdNetBind) SetIOActivityFuncs(onRead func(size int), onWrite func(size int)) {
 	s.onRead = onRead
 	s.onWrite = onWrite
+}
+
+// SetFlowOpener sets a function returning a datagram written ahead of the first batch of
+// each flow, a destination and the socket reaching it, so Open and egress changes start
+// new flows. The datagram is not reported to onWrite. Call it before Open.
+func (s *StdNetBind) SetFlowOpener(newOpener func() []byte) {
+	s.newOpener = newOpener
+	s.openerFlows = make(map[netip.AddrPort]*openerFlow)
 }
 
 // messagePool recycles the [ipv6.Message] batches that the read and write
@@ -545,6 +565,9 @@ func (s *StdNetBind) Close() error {
 	s.v6 = nil
 	s.blackhole4 = false
 	s.blackhole6 = false
+	s.openerAccess.Lock()
+	clear(s.openerFlows)
+	s.openerAccess.Unlock()
 	return errs
 }
 
@@ -625,17 +648,21 @@ func (s *StdNetBind) SendTo(flow int, bufs [][]byte, endpoint Endpoint, offset i
 			}
 		}
 	}
+	var memberConn *net.UDPConn
 	if s.egressProvider != nil {
-		memberConn := s.egressProvider.LookupEgress(standardEndpoint.AddrPort)
-		if memberConn != nil {
-			for _, buf := range bufs {
-				_, err = memberConn.WriteToUDPAddrPort(buf[offset:], standardEndpoint.AddrPort)
-				if err != nil {
-					return err
-				}
+		memberConn = s.egressProvider.LookupEgress(standardEndpoint.AddrPort)
+	}
+	if s.newOpener != nil && len(bufs) > 0 {
+		s.sendOpener(sock, memberConn, standardEndpoint, ua, (*msgs)[:1])
+	}
+	if memberConn != nil {
+		for _, buf := range bufs {
+			_, err = memberConn.WriteToUDPAddrPort(buf[offset:], standardEndpoint.AddrPort)
+			if err != nil {
+				return err
 			}
-			return nil
 		}
+		return nil
 	}
 retry:
 	if offload {
@@ -667,6 +694,48 @@ retry:
 		return ErrUDPGSODisabled{onLaddr: sock.conn.LocalAddr().String(), RetryErr: err}
 	}
 	return err
+}
+
+// sendOpener borrows msgs[0] before the batch fills it. A flow counts as opened only once the
+// opener is written, so a failed write is retried with the next batch; racing senders wait.
+func (s *StdNetBind) sendOpener(sock *stdNetSocket, memberConn *net.UDPConn, endpoint *StdNetEndpoint, ua *net.UDPAddr, msgs []ipv6.Message) {
+	flowConn := sock.conn
+	if memberConn != nil {
+		flowConn = memberConn
+	}
+	s.openerAccess.RLock()
+	flow := s.openerFlows[endpoint.AddrPort]
+	s.openerAccess.RUnlock()
+	if flow == nil || flow.conn != flowConn {
+		s.openerAccess.Lock()
+		flow = s.openerFlows[endpoint.AddrPort]
+		if flow == nil || flow.conn != flowConn {
+			flow = &openerFlow{conn: flowConn}
+			s.openerFlows[endpoint.AddrPort] = flow
+		}
+		s.openerAccess.Unlock()
+	}
+	if flow.opened.Load() {
+		return
+	}
+	flow.access.Lock()
+	defer flow.access.Unlock()
+	if flow.opened.Load() {
+		return
+	}
+	packet := s.newOpener()
+	var err error
+	if memberConn != nil {
+		_, err = memberConn.WriteToUDPAddrPort(packet, endpoint.AddrPort)
+	} else {
+		msgs[0].Buffers[0] = packet
+		msgs[0].Addr = ua
+		setSrcControl(&msgs[0].OOB, endpoint)
+		err = s.send(sock, msgs)
+	}
+	if err == nil {
+		flow.opened.Store(true)
+	}
 }
 
 func (s *StdNetBind) SetReservedForEndpoint(destination netip.AddrPort, reserved [3]byte) {
