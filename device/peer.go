@@ -74,6 +74,10 @@ type Peer struct {
 		candidates     []conn.Endpoint
 		clearSrcOnTx   bool // signal to val.ClearSrc() prior to next packet transmission
 		disableRoaming bool
+		// While a background lookup runs: the latest initiation and where it went.
+		resolving        bool
+		initiation       [][]byte
+		initiationSentTo []string
 	}
 
 	timers struct {
@@ -673,12 +677,24 @@ func (peer *Peer) SetEndpointFromPacket(endpoint conn.Endpoint) {
 	peer.endpoint.val = endpoint
 }
 
-func (peer *Peer) resolveEndpoints() []conn.Endpoint {
+// handshakeCandidates resolves inline only while nothing is known; deferred hands the lookup to refreshEndpoints.
+func (peer *Peer) handshakeCandidates() (candidates []conn.Endpoint, deferred bool) {
 	resolver := peer.device.endpointResolverFn.Load()
 	if resolver == nil {
-		return nil
+		return nil, false
 	}
-	resolved, err := (*resolver)(peer.handshake.remoteStatic)
+	peer.endpoint.Lock()
+	candidates = peer.endpoint.candidates
+	known := peer.endpoint.val != nil || len(candidates) > 0
+	peer.endpoint.Unlock()
+	if known {
+		return candidates, true
+	}
+	return peer.resolveEndpoints(*resolver), false
+}
+
+func (peer *Peer) resolveEndpoints(resolver PeerEndpointResolverFunc) []conn.Endpoint {
+	resolved, err := resolver(peer.handshake.remoteStatic)
 	peer.endpoint.Lock()
 	defer peer.endpoint.Unlock()
 	if err != nil {
@@ -687,6 +703,64 @@ func (peer *Peer) resolveEndpoints() []conn.Endpoint {
 		peer.endpoint.candidates = resolved
 	}
 	return peer.endpoint.candidates
+}
+
+// refreshEndpoints resolves off the initiating goroutine, which may be the peer's sequential sender or receiver.
+func (peer *Peer) refreshEndpoints(initiation [][]byte, candidates []conn.Endpoint) {
+	peer.endpoint.Lock()
+	sentTo := make([]string, 0, len(candidates)+1)
+	if peer.endpoint.val != nil {
+		sentTo = append(sentTo, peer.endpoint.val.DstToString())
+	}
+	for _, candidate := range candidates {
+		sentTo = append(sentTo, candidate.DstToString())
+	}
+	peer.endpoint.initiation = initiation
+	peer.endpoint.initiationSentTo = sentTo
+	if peer.endpoint.resolving {
+		peer.endpoint.Unlock()
+		return
+	}
+	peer.endpoint.resolving = true
+	peer.endpoint.Unlock()
+
+	go func() {
+		var resolved []conn.Endpoint
+		if resolver := peer.device.endpointResolverFn.Load(); resolver != nil {
+			resolved = peer.resolveEndpoints(*resolver)
+		}
+		peer.endpoint.Lock()
+		initiation := peer.endpoint.initiation
+		sentTo := peer.endpoint.initiationSentTo
+		peer.endpoint.resolving = false
+		peer.endpoint.initiation = nil
+		peer.endpoint.initiationSentTo = nil
+		peer.endpoint.Unlock()
+
+		var fresh []conn.Endpoint
+		for _, candidate := range resolved {
+			destination := candidate.DstToString()
+			if !slices.Contains(sentTo, destination) {
+				sentTo = append(sentTo, destination)
+				fresh = append(fresh, candidate)
+			}
+		}
+		if len(fresh) == 0 || initiation == nil || !peer.runningState.isRunning.Load() || !peer.awaitingHandshakeResponse() {
+			return
+		}
+		peer.device.net.RLock()
+		defer peer.device.net.RUnlock()
+		if peer.device.isClosed() {
+			return
+		}
+		peer.sendToEndpointsLocked(initiation, fresh)
+	}()
+}
+
+func (peer *Peer) awaitingHandshakeResponse() bool {
+	peer.handshake.mutex.RLock()
+	defer peer.handshake.mutex.RUnlock()
+	return peer.handshake.state == handshakeInitiationCreated
 }
 
 // sendHandshakeBuffersLocked sends buffers to the peer's current endpoint and
@@ -720,7 +794,11 @@ func (peer *Peer) sendHandshakeBuffersLocked(buffers [][]byte, candidates []conn
 	if len(endpoints) == 0 {
 		return errors.New("no known endpoint for peer")
 	}
+	return peer.sendToEndpointsLocked(buffers, endpoints)
+}
 
+// sendToEndpointsLocked succeeds when one endpoint accepted the send. The caller must hold the net read lock.
+func (peer *Peer) sendToEndpointsLocked(buffers [][]byte, endpoints []conn.Endpoint) error {
 	var totalLen uint64
 	for _, buffer := range buffers {
 		totalLen += uint64(len(buffer))
