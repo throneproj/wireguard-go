@@ -205,7 +205,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.handshake.lastSentHandshake = time.Now()
 	peer.handshake.mutex.Unlock()
 
-	candidates := peer.resolveEndpoints()
+	candidates, deferred := peer.handshakeCandidates()
 
 	msg, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
@@ -271,6 +271,9 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
 	}
 	peer.timersHandshakeInitiated()
+	if deferred {
+		peer.refreshEndpoints(sendBuffer, candidates)
+	}
 
 	return err
 }

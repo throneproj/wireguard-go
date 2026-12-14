@@ -927,8 +927,13 @@ func (device *Device) SetPriorityMessageOnEstablishmentFunc(f PeerPriorityMessag
 // current endpoint via roaming. When it fails, the candidates from its last
 // successful invocation for that peer are reused.
 //
-// It is called from the goroutine initiating the handshake, which blocks until
-// it returns, including when the initiation originates from within [Device.IpcSet].
+// While the peer has neither an endpoint nor a candidate, it is called from the
+// goroutine initiating the handshake, which blocks until it returns, including
+// when the initiation originates from within [Device.IpcSet]. After that the
+// initiation goes out at once to the known endpoints and the call runs in the
+// background, one per peer at a time; an initiation still awaiting its response
+// is then sent on to the new candidates it returns. A slow resolver thus never
+// holds up the peer's established traffic during a rekey.
 //
 // The callback must be concurrent-safe and must not call back into [Device].
 type PeerEndpointResolverFunc func(peer NoisePublicKey) ([]conn.Endpoint, error)
